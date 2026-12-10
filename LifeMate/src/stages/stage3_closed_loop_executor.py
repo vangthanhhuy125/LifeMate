@@ -1,7 +1,8 @@
 """Stage 3: Closed-Loop POMDP Tool Executor with Validate-Before-Call Self-Correction."""
 
+import json
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.modules.validator_guard import ValidatorGuard
 from src.stages.stage2_pomdp_planner import Stage2POMDPPlanner
@@ -33,6 +34,14 @@ class Stage3ClosedLoopExecutor:
         self.max_steps = int(exec_cfg.get("max_steps", 6))
         self.max_retries = int(exec_cfg.get("max_self_correction_retries", 2))
         self.max_sample_time_sec = float(hw_cfg.get("max_sample_time_sec", 28.0))
+
+    @staticmethod
+    def _action_signature(action: POMDPAction) -> Tuple[str, str]:
+        """Build a canonical signature `(tool_name, sorted_args_json)` to detect repeated calls."""
+        return (
+            str(action.tool_name or ""),
+            json.dumps(action.arguments or {}, sort_keys=True, ensure_ascii=False),
+        )
 
     def execute_episode(
         self,
@@ -72,6 +81,7 @@ class Stage3ClosedLoopExecutor:
             step_idx += 1
             retry_count = 0
             committed = False
+            rejected_sigs: Set[Tuple[str, str]] = set()
 
             while retry_count <= self.max_retries:
                 if (time.monotonic() - start_time) >= self.max_sample_time_sec:
@@ -89,6 +99,12 @@ class Stage3ClosedLoopExecutor:
                     candidate_action.action_type == ActionType.TERMINATE
                     or not candidate_action.tool_name
                 ):
+                    belief_state.terminated = True
+                    break
+
+                cand_sig = self._action_signature(candidate_action)
+                if cand_sig in rejected_sigs:
+                    # Ngắt sớm nếu planner lặp lại đúng lệnh vừa bị ValidatorGuard từ chối
                     belief_state.terminated = True
                     break
 
@@ -128,9 +144,13 @@ class Stage3ClosedLoopExecutor:
                     committed = True
                     break
 
-                # Validation failed -> Check if validator suggests a prerequisite read tool
+                # Validation failed -> Check if validator suggests an unobserved prerequisite read tool
                 suggested_read = val_outcome.get("suggested_read_tool")
-                if suggested_read and suggested_read in tools_map:
+                if (
+                    suggested_read
+                    and suggested_read in tools_map
+                    and suggested_read not in belief_state.observed_read_tools
+                ):
                     read_action = POMDPAction(
                         action_type=ActionType.CALL_TOOL,
                         tool_name=suggested_read,
@@ -171,6 +191,7 @@ class Stage3ClosedLoopExecutor:
                 if (
                     missing_params
                     and retry_count == self.max_retries
+                    and not belief_state.asked_missing_info
                     and "sys.ask_missing_info" in tools_map
                 ):
                     ask_action = POMDPAction(
@@ -227,6 +248,7 @@ class Stage3ClosedLoopExecutor:
                         was_committed_to_env=False,
                     )
                 )
+                rejected_sigs.add(cand_sig)
                 retry_count += 1
 
             if not committed and not belief_state.terminated:
