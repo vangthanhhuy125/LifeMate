@@ -1,5 +1,6 @@
-"""Dynamic Schema Pruning Module tailored for <5B LLMs and 16K Context Window."""
+"""Dynamic Schema Pruning Module tailored for <5B LLMs and focused context budgets."""
 
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
@@ -8,9 +9,97 @@ import yaml
 from src.modules.schema_pruner import SchemaPruner
 from src.utils.pomdp_types import ToolSpec
 
+APP_ALIASES: Dict[str, str] = {
+    "ride": "ride_hailing",
+    "reminder": "reminders",
+    "bill": "bill_payment",
+    "food": "food_delivery",
+    "ticket": "event_tickets",
+    "ott": "chat_ott",
+    "note": "notes",
+    "task": "tasks",
+    "contact": "contacts",
+    "habit": "habit_tracker",
+    "stock": "stocks",
+    "gold": "gold_price",
+    "fuel": "fuel_price",
+    "vacuum": "robot_vacuum",
+    "lock": "door_lock",
+    "security": "home_security",
+    "automation": "home_automation",
+    "chore": "household_chores",
+    "chores": "household_chores",
+    "meeting": "video_meeting",
+    "podcast": "podcast_radio",
+    "radio": "podcast_radio",
+    "package": "package_tracking",
+    "subscription": "subscriptions",
+    "med": "medication",
+    "bike": "bike_rental",
+    "transit": "public_transit",
+}
+
+DOMAIN_KEYWORDS: Dict[str, List[str]] = {
+    "alarm": ["báo thức", "alarm", "gọi dậy", "đánh thức"],
+    "calendar": ["lịch", "cuộc họp", "sự kiện", "lịch hẹn", "lùi lịch", "hủy lịch", "dời lịch"],
+    "reminders": ["nhắc tôi", "nhắc anh", "nhắc chị", "nhắc em", "nhắc mình", "lời nhắc", "nhắc nhở", "nhắc"],
+    "notes": ["ghi chú", "note", "nốt", "lưu vào ghi chú"],
+    "tasks": ["việc cần làm", "task", "công việc", "deadline", "hạn chót", "hoàn thành việc", "việc"],
+    "contacts": ["danh bạ", "số điện thoại", "liên hệ"],
+    "phone": ["gọi điện", "gọi cho", "gọi lại", "cuộc gọi"],
+    "sms": ["sms", "tin nhắn", "nhắn tin"],
+    "chat_ott": ["zalo", "nhắn zalo", "gọi video", "nhóm chat", "nhắn cho"],
+    "email": ["email", "mail", "thư nháp", "hộp thư", "soạn thư", "gửi thư", "thư"],
+    "banking": ["ngân hàng", "tài khoản thanh toán", "tiết kiệm", "chuyển khoản", "số dư", "giao dịch", "chuyển tiền", "chuyển cho"],
+    "ewallet": ["ví điện tử", "nạp tiền điện thoại", "quét qr", "trả bằng ví", "nạp ví", "chuyển ví", "ví"],
+    "bill_payment": ["hóa đơn", "tiền điện", "tiền nước", "tiền mạng", "tiền truyền hình", "tự động thanh toán"],
+    "smart_home": ["đèn", "quạt", "điều hòa", "máy lạnh", "công tắc", "rèm", "tầng", "phòng khách", "phòng ngủ", "phòng làm việc", "nhiệt độ"],
+    "appliances": ["máy giặt", "máy lọc không khí", "máy sấy", "máy rửa bát", "thiết bị gia dụng"],
+    "robot_vacuum": ["robot hút bụi", "hút bụi", "lau nhà"],
+    "door_lock": ["khóa cửa", "mở khóa", "cửa chính", "cửa sau"],
+    "home_security": ["camera", "an ninh", "cảnh báo an ninh", "báo động"],
+    "home_automation": ["tự động hóa", "quy tắc", "kịch bản tự động", "rule"],
+    "household_chores": ["việc nhà", "phân công", "dọn dẹp", "rửa bát", "đổ rác"],
+    "music": ["nhạc", "bài hát", "playlist", "volume", "âm lượng"],
+    "tv": ["tivi", "ti vi", "vtv", "kênh", "chương trình tivi"],
+    "podcast_radio": ["podcast", "radio", "đài phát thanh", "tập podcast"],
+    "weather": ["thời tiết", "mưa", "nắng", "nhiệt độ ngoài trời", "dự báo"],
+    "ride_hailing": ["đặt xe", "gọi xe", "xe 4 chỗ", "xe bốn chỗ", "xe 7 chỗ", "xe bảy chỗ", "xe máy", "taxi", "ô tô", "đón tôi"],
+    "food_delivery": ["đặt món", "đặt đồ ăn", "quán ăn", "bún bò", "cơm tấm", "trà sữa", "giao đồ ăn", "đơn đồ ăn"],
+    "grocery": ["app đi chợ", "mua đồ ăn tươi", "đặt sữa", "trứng gà", "rau cải", "gạo"],
+    "shopping_list": ["danh sách đi chợ", "danh sách mua sắm", "mua thêm vào danh sách"],
+    "pantry": ["tủ bếp", "kho đồ ăn", "trong tủ", "trừ trong tủ", "còn trong tủ"],
+    "ecommerce": ["đơn hàng", "trả hàng", "hoàn hàng", "mua trên sàn", "giỏ hàng"],
+    "event_tickets": ["vé xem", "đêm nhạc", "hòa nhạc", "hội thảo", "triển lãm", "vở kịch", "khán đài"],
+    "gold_price": ["giá vàng", "vàng sjc", "vàng nhẫn", "vàng thế giới", "mua vàng", "bán vàng"],
+    "fuel_price": ["giá xăng", "giá dầu", "ron 95", "đổ xăng", "xăng"],
+    "stocks": ["cổ phiếu", "mã cổ", "chứng khoán", "giá vốn", "cảnh báo giá", "danh mục"],
+    "exchange_rate": ["tỷ giá", "đổi tiền", "ngoại tệ", "usd", "eur", "jpy"],
+    "calculator": ["tính", "quy đổi", "đổi đơn vị", "bao nhiêu phần trăm"],
+    "habit_tracker": ["thói quen", "đánh dấu hôm nay", "ghi bù", "chạy bộ", "uống nước", "tập thể dục"],
+    "fitness": ["bước chân", "calo", "mục tiêu vận động", "tập luyện", "fitness"],
+    "medication": ["thuốc", "uống thuốc", "đơn thuốc", "liều thuốc"],
+    "learning": ["khóa học", "bài học", "học tập", "tiến độ học", "đăng ký học"],
+    "library": ["thư viện", "mượn sách", "đặt sách", "cuốn sách", "giữ sách"],
+    "video_meeting": ["họp trực tuyến", "phòng họp", "meeting", "zoom", "meet", "tham gia họp"],
+    "news": ["tin tức", "bài báo", "báo", "tin nổi bật"],
+    "lottery": ["xổ số", "kết quả xổ số", "giải đặc biệt", "đài"],
+    "package_tracking": ["vận đơn", "kiện hàng", "giao hàng", "mã vận đơn", "bưu kiện"],
+    "subscriptions": ["gói đăng ký", "gia hạn", "hủy gói", "subscription"],
+    "bike_rental": ["xe đạp", "thuê xe đạp", "trạm xe đạp"],
+    "flights": ["vé máy bay", "chuyến bay", "sân bay", "hạ cánh", "cất cánh", "bay đi", "bay vào", "bay ra", "check in"],
+    "train_bus_tickets": ["vé tàu", "vé xe khách", "ga hà nội", "chuyến tàu", "tàu hỏa"],
+    "parking": ["bãi xe", "bãi đỗ", "gửi xe", "giữ chỗ đỗ", "phiên gửi xe"],
+    "public_transit": ["xe buýt", "metro", "tàu điện", "thẻ xe buýt", "tuyến buýt"],
+    "maps": ["bản đồ", "chỉ đường", "tìm đường", "đường từ nhà", "lưu địa điểm"],
+    "recipes": ["công thức", "cách nấu", "cách làm", "món ăn", "nấu ăn"],
+    "translate": ["dịch sang tiếng", "dịch giúp", "dịch câu", "dịch qua tiếng"],
+    "loyalty": ["điểm thưởng", "đổi điểm", "voucher", "mã giảm giá", "thành viên"],
+}
+
 
 class DynamicSchemaPruner(SchemaPruner):
-    """Prunes the full split catalog down to `installed_apps` and detects Out-of-Scope requests."""
+    """Prunes the full split catalog down to focused installed apps for sub-5B LLMs."""
 
     def __init__(
         self,
@@ -26,12 +115,19 @@ class DynamicSchemaPruner(SchemaPruner):
             prune_cfg.get("retain_xref_provider_read_tools", True)
         )
         self.compact_descriptions = bool(prune_cfg.get("compact_descriptions", True))
+        self.max_focused_apps = int(prune_cfg.get("max_focused_apps", 5))
 
-        self.app_keywords: Dict[str, List[str]] = {}
+        self.app_keywords: Dict[str, List[str]] = {
+            k: list(v) for k, v in DOMAIN_KEYWORDS.items()
+        }
         self._load_app_keywords()
 
+    @staticmethod
+    def canonical_app(app_name: str) -> str:
+        a = str(app_name).strip()
+        return APP_ALIASES.get(a, a)
+
     def _load_app_keywords(self) -> None:
-        """Load domain keyword mappings from lexicon config."""
         asr_cfg = self.config.get("asr", {})
         lex_path = Path(asr_cfg.get("lexicon_path", "configs/lexicon/code_switching_vi_en.yaml"))
         if lex_path.exists():
@@ -39,13 +135,17 @@ class DynamicSchemaPruner(SchemaPruner):
                 data = yaml.safe_load(f) or {}
             raw_kw = data.get("app_keywords") or {}
             for app_name, kw_list in raw_kw.items():
+                canon = self.canonical_app(app_name)
                 if isinstance(kw_list, list):
-                    self.app_keywords[str(app_name)] = [str(k).lower() for k in kw_list]
+                    bucket = self.app_keywords.setdefault(canon, [])
+                    for k in kw_list:
+                        kl = str(k).lower()
+                        if kl not in bucket:
+                            bucket.append(kl)
 
     def _extract_context_installed_tools(
         self, sample_context: Dict[str, Any]
     ) -> Dict[str, List[ToolSpec]]:
-        """Extract tool schemas embedded directly inside `context.installed_apps` if present."""
         installed = sample_context.get("installed_apps") or {}
         extracted: Dict[str, List[ToolSpec]] = {}
 
@@ -70,36 +170,69 @@ class DynamicSchemaPruner(SchemaPruner):
 
         return extracted
 
+    def score_installed_apps(
+        self,
+        installed_map: Dict[str, List[ToolSpec]],
+        normalized_utterance: str,
+        extracted_clues: Dict[str, Any],
+    ) -> List[tuple]:
+        lower = normalized_utterance.lower()
+        utt_tokens = set(re.findall(r"\w+", lower))
+        scored: List[tuple] = []
+
+        for app_id, specs in installed_map.items():
+            if app_id == "sys":
+                continue
+            sc = 0.0
+            for kw in self.app_keywords.get(app_id, []):
+                if kw in lower:
+                    sc += 4.5
+            for spec in specs:
+                tool_short = spec.name.split(".")[-1].replace("_", " ").lower()
+                if tool_short and len(tool_short) > 3 and tool_short in lower:
+                    sc += 3.0
+                desc_tokens = {w for w in re.findall(r"\w+", spec.description.lower()) if len(w) > 2}
+                sc += 0.35 * len(utt_tokens & desc_tokens)
+
+            if app_id == "smart_home" and any(k in extracted_clues for k in ("temperature", "device_types", "room")):
+                sc += 4.5
+            if app_id == "ride_hailing" and "destination_address" in extracted_clues and any(w in lower for w in ("đặt xe", "gọi xe", "đón")):
+                sc += 4.5
+            scored.append((sc, app_id))
+
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        return scored
+
     def detect_intent_apps(
         self, normalized_utterance: str, extracted_clues: Dict[str, Any]
     ) -> List[str]:
-        """Identify which app domains are requested by the user's utterance."""
         lower = normalized_utterance.lower()
         matched_apps: List[str] = []
 
         for app_id, kw_list in self.app_keywords.items():
             for kw in kw_list:
                 if kw in lower:
-                    if app_id not in matched_apps:
-                        matched_apps.append(app_id)
+                    canon = self.canonical_app(app_id)
+                    if canon not in matched_apps:
+                        matched_apps.append(canon)
                     break
 
-        # Also check tool descriptions and names from catalog
         for app_id, specs in self.tools_by_app.items():
-            if app_id == "sys" or app_id in matched_apps:
+            canon = self.canonical_app(app_id)
+            if canon == "sys" or canon in matched_apps:
                 continue
             for spec in specs:
                 tool_short = spec.name.split(".")[-1].replace("_", " ").lower()
                 if tool_short and len(tool_short) > 3 and tool_short in lower:
-                    matched_apps.append(app_id)
+                    matched_apps.append(canon)
                     break
 
-        if "temperature" in extracted_clues or "device_types" in extracted_clues or "room" in extracted_clues:
+        if any(k in extracted_clues for k in ("temperature", "device_types", "room")):
             if "smart_home" not in matched_apps:
                 matched_apps.append("smart_home")
         if "destination_address" in extracted_clues and any(w in lower for w in ("đặt xe", "gọi xe", "đón tôi")):
-            if "ride" not in matched_apps:
-                matched_apps.append("ride")
+            if "ride_hailing" not in matched_apps:
+                matched_apps.append("ride_hailing")
 
         return matched_apps
 
@@ -108,8 +241,8 @@ class DynamicSchemaPruner(SchemaPruner):
         sample_context: Dict[str, Any],
         normalized_utterance: str,
         extracted_clues: Optional[Dict[str, Any]] = None,
+        forced_apps: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Filter tool schemas for a sample and compute out-of-scope likelihood."""
         clues = extracted_clues or {}
         installed_map = self._extract_context_installed_tools(sample_context)
         installed_app_names = list(installed_map.keys())
@@ -118,46 +251,36 @@ class DynamicSchemaPruner(SchemaPruner):
         intent_apps = self.detect_intent_apps(normalized_utterance, clues)
         candidate_apps = [app for app in intent_apps if app in installed_set]
 
-        # Out-of-scope detection:
-        # 1) No apps are installed at all, OR
-        # 2) Utterance clearly targets specific domain apps (e.g. ride/food/banking),
-        #    and NONE of the requested domain apps are installed on the device.
-        is_out_of_scope_likely = False
-        if not installed_app_names:
-            is_out_of_scope_likely = True
-        elif intent_apps and not candidate_apps:
-            # Check if contacts is supporting banking/email; if not, it's out of scope
-            is_out_of_scope_likely = True
-
+        # Chỉ chặn cứng OOS khi không có bất kỳ ứng dụng nào được cài đặt
+        is_out_of_scope_likely = len(installed_app_names) == 0
         total_catalog_count = max(1, len(self.tools_by_name))
 
-        if not self.enable_dynamic_pruning:
-            all_tools = self.get_all_tools()
-            return {
-                "tools": all_tools,
-                "candidate_apps": candidate_apps or installed_app_names,
-                "is_out_of_scope_likely": is_out_of_scope_likely,
-                "schemas_json": [
-                    self.to_compact_json(t, self.compact_descriptions) for t in all_tools
-                ],
-                "stats": {
-                    "total_catalog_tools": total_catalog_count,
-                    "pruned_tools_count": len(all_tools),
-                    "reduction_ratio": 0.0,
-                },
-            }
+        scored_installed = self.score_installed_apps(installed_map, normalized_utterance, clues)
+        focused_apps: List[str] = []
+        for fa in (forced_apps or []):
+            canon_fa = self.canonical_app(fa)
+            if canon_fa in installed_set and canon_fa not in focused_apps:
+                focused_apps.append(canon_fa)
+        for ca in candidate_apps:
+            if ca not in focused_apps and len(focused_apps) < self.max_focused_apps:
+                focused_apps.append(ca)
+        for _, app_id in scored_installed:
+            if app_id not in focused_apps and len(focused_apps) < self.max_focused_apps:
+                focused_apps.append(app_id)
+
+        if "contacts" in installed_set and "contacts" not in focused_apps:
+            if set(focused_apps) & {"phone", "sms", "chat_ott", "email", "banking", "ewallet"}:
+                focused_apps.append("contacts")
 
         selected_tools: List[ToolSpec] = []
         seen_names: Set[str] = set()
 
-        # Keep all tools belonging to `context.installed_apps`
-        for app_id in installed_app_names:
+        for app_id in focused_apps:
             for spec in installed_map.get(app_id, []):
                 if spec.name not in seen_names:
                     selected_tools.append(spec)
                     seen_names.add(spec.name)
 
-        # Ensure any read tools providing x-ref entities within installed apps are preserved
         if self.retain_xref_provider_read_tools:
             referenced_apps: Set[str] = set()
             for spec in list(selected_tools):
@@ -171,7 +294,6 @@ class DynamicSchemaPruner(SchemaPruner):
                         selected_tools.append(spec)
                         seen_names.add(spec.name)
 
-        # Always retain `sys.ask_missing_info` if meta tools are enabled
         if self.retain_meta_tools:
             meta_spec = self.tools_by_name.get("sys.ask_missing_info", self.META_ASK_MISSING_SPEC)
             if meta_spec.name not in seen_names:
@@ -181,7 +303,8 @@ class DynamicSchemaPruner(SchemaPruner):
         reduction = 1.0 - (len(selected_tools) / float(total_catalog_count))
         return {
             "tools": selected_tools,
-            "candidate_apps": candidate_apps if candidate_apps else installed_app_names,
+            "candidate_apps": candidate_apps if candidate_apps else focused_apps,
+            "focused_apps": focused_apps,
             "is_out_of_scope_likely": is_out_of_scope_likely,
             "schemas_json": [
                 self.to_compact_json(t, self.compact_descriptions) for t in selected_tools
