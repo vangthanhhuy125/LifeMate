@@ -53,14 +53,21 @@ class Stage1PerceptionAndGrounding:
         extracted_clues = nlu_out["clues"]
 
         # 3. Dynamic Schema Pruning & Out-of-Scope Detection
+        history_apps: List[str] = []
+        for turn in sample.history or []:
+            if isinstance(turn, dict):
+                for tc in turn.get("tool_calls") or []:
+                    if isinstance(tc, dict) and tc.get("name") and "." in str(tc["name"]):
+                        app_id = self.pruner.canonical_app(str(tc["name"]).split(".")[0])
+                        if app_id != "sys" and app_id not in history_apps:
+                            history_apps.append(app_id)
+
         prune_out = self.pruner.prune_for_sample(
             sample_context=sample.context,
             normalized_utterance=normalized_utterance,
             extracted_clues=extracted_clues,
+            forced_apps=history_apps,
         )
-        pruned_tools: List[ToolSpec] = prune_out["tools"]
-        candidate_apps: List[str] = prune_out["candidate_apps"]
-        is_out_of_scope_likely: bool = prune_out["is_out_of_scope_likely"]
 
         # 4. Initialize POMDP Belief State b_0
         belief_state: BeliefState = self.memory.initialize_belief_state(
