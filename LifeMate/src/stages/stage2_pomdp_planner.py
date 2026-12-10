@@ -1,14 +1,14 @@
-"""Stage 2: State-Grounded POMDP Policy Planner with Unified ChatML & Expected Utility."""
+"""Stage 2 V3: State-Grounded POMDP Policy Planner with Compact Signatures & 14-Day Calendar Grounding."""
 
+from datetime import datetime, timedelta
 import inspect
 import json
 import re
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
-from src.modules.dynamic_schema_pruner import APP_ALIASES
-from src.modules.schema_pruner import SchemaPruner
+from src.modules.dynamic_schema_pruner import APP_ALIASES, DynamicSchemaPruner, SHORT_TYPE_MAP
 from src.utils.pomdp_types import (
     ActionType,
     BeliefState,
@@ -20,10 +20,22 @@ from src.utils.token_budget import TokenBudgetManager
 
 UNIFIED_SYSTEM_PROMPT = (
     "Bạn là LifeMate AI Agent hướng tác vụ tiếng Việt theo mô hình POMDP. "
-    "Hãy phân tích khẩu lệnh, lịch sử hội thoại, ngữ cảnh thiết bị, lược đồ công cụ khả dụng "
-    "và lịch sử thực thi để xuất ra DUY NHẤT một đối tượng JSON hành động tiếp theo "
-    "(CALL_TOOL, ASK_MISSING, hoặc TERMINATE)."
+    "Hãy phân tích khẩu lệnh, lịch sử hội thoại, ngữ cảnh (bao gồm thứ trong tuần và lịch 14 ngày), "
+    "danh sách công cụ khả dụng (ký hiệu `*` là tham số bắt buộc, `@...` là ID phải lấy từ công cụ đọc trước đó) "
+    "và lịch sử thực thi để xuất ra DUY NHẤT một đối tượng JSON hành động tiếp theo: "
+    "CALL_TOOL, ASK_MISSING (sys.ask_missing_info), hoặc TERMINATE."
 )
+
+VI_WEEKDAYS = [
+    "Thứ Hai",
+    "Thứ Ba",
+    "Thứ Tư",
+    "Thứ Năm",
+    "Thứ Sáu",
+    "Thứ Bảy",
+    "Chủ Nhật",
+]
+VI_WEEKDAYS_SHORT = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"]
 
 SMART_HOME_TOOL_TYPES: Dict[str, Tuple[str, ...]] = {
     "smart_home.light_set": ("light", "lamp"),
@@ -35,7 +47,7 @@ SMART_HOME_TOOL_TYPES: Dict[str, Tuple[str, ...]] = {
 
 
 class Stage2POMDPPlanner:
-    """Computes POMDP action decisions over BeliefState b_k via Unified ChatML LLM and Utility Grounding."""
+    """Computes POMDP action decisions over BeliefState b_k via Unified V3 ChatML LLM and Utility Grounding."""
 
     def __init__(self, config: Dict[str, Any]) -> None:
         self.config = config
@@ -45,10 +57,10 @@ class Stage2POMDPPlanner:
         self.model_name_or_path = str(
             plan_cfg.get("llm_model_name_or_path", "Qwen/Qwen2.5-3B-Instruct")
         )
-        self.lora_adapter_path = str(plan_cfg.get("lora_adapter_path", "artifacts/lora_adapter"))
+        self.lora_adapter_path = str(plan_cfg.get("lora_adapter_path", "artifacts/lora_adapter_v3"))
         self.backend = str(plan_cfg.get("backend", "heuristic_or_hf"))
         self.max_new_tokens = int(plan_cfg.get("max_new_tokens", 220))
-        self.max_prompt_tokens = int(plan_cfg.get("max_prompt_tokens", 2048))
+        self.max_prompt_tokens = int(plan_cfg.get("max_prompt_tokens", 2560))
         self.use_heuristic_fallback = bool(plan_cfg.get("use_heuristic_fallback", True))
         self.info_gain_read_bonus = float(plan_cfg.get("info_gain_read_bonus", 0.35))
         self.missing_param_ask_threshold = float(
@@ -60,7 +72,6 @@ class Stage2POMDPPlanner:
             safe_prompt_tokens=int(hw_cfg.get("safe_prompt_tokens", 12288)),
             reserved_generation_tokens=self.max_new_tokens,
         )
-        self._schema_serializer = SchemaPruner()
 
         self._llm_model = None
         self._llm_tokenizer = None
@@ -70,6 +81,93 @@ class Stage2POMDPPlanner:
     @staticmethod
     def _norm(text: str) -> str:
         return unicodedata.normalize("NFC", str(text).strip())
+
+    @staticmethod
+    def build_calendar_context(current_time_iso: Optional[str]) -> Dict[str, str]:
+        """Derive Vietnamese weekday and a compact 14-day lookup table from current_time ISO."""
+        if not current_time_iso:
+            return {}
+        try:
+            iso_str = str(current_time_iso).strip().replace("Z", "+00:00")
+            dt = datetime.fromisoformat(iso_str)
+            wd_name = VI_WEEKDAYS[dt.weekday()]
+            cal_items: List[str] = []
+            # Từ hôm qua (-1) đến 13 ngày tiếp theo (+13)
+            for delta in range(-1, 14):
+                d = dt + timedelta(days=delta)
+                tag = VI_WEEKDAYS_SHORT[d.weekday()]
+                prefix = "Hôm qua " if delta == -1 else ("Hôm nay " if delta == 0 else "")
+                cal_items.append(f"{prefix}{tag}={d.strftime('%Y-%m-%d')}")
+            return {
+                "weekday": wd_name,
+                "calendar_14d": ", ".join(cal_items),
+            }
+        except Exception:
+            return {}
+
+    @staticmethod
+    def format_tool_signature(tool_item: Union[ToolSpec, Dict[str, Any], str]) -> str:
+        """Convert ToolSpec, legacy schema dict, or preformatted string into a 1-line compact signature."""
+        if isinstance(tool_item, str):
+            return tool_item
+        if isinstance(tool_item, ToolSpec):
+            return DynamicSchemaPruner.to_compact_signature(tool_item)
+        if isinstance(tool_item, dict):
+            name = str(tool_item.get("name", ""))
+            kind = str(tool_item.get("kind", "write"))
+            desc = re.sub(r"\s+", " ", str(tool_item.get("description") or "")).strip()[:65]
+            raw_params = tool_item.get("parameters") if isinstance(tool_item.get("parameters"), dict) else {}
+            props = raw_params.get("properties") or {}
+            req_set = set(tool_item.get("required") or raw_params.get("required") or [])
+            xref_map = tool_item.get("x_ref") or {}
+            one_of_groups = tool_item.get("x_one_of") or raw_params.get("x-one-of") or []
+
+            parts: List[str] = []
+            for p_name, p_def in props.items():
+                if not isinstance(p_def, dict):
+                    continue
+                star = "*" if p_name in req_set else ""
+                enums = p_def.get("enum")
+                if isinstance(enums, list) and enums:
+                    type_str = f"enum[{'|'.join(str(x) for x in enums[:8])}]"
+                else:
+                    raw_t = str(p_def.get("type") or "any").lower()
+                    type_str = SHORT_TYPE_MAP.get(raw_t, raw_t)
+                xref = xref_map.get(p_name) or p_def.get("x-ref")
+                xref_str = f"@{xref}" if xref else ""
+                parts.append(f"{p_name}{star}:{type_str}{xref_str}")
+
+            one_of_suffix = ""
+            if one_of_groups:
+                g_str = ",".join("|".join(g) for g in one_of_groups if g)
+                if g_str:
+                    one_of_suffix = f" oneOf[{g_str}]"
+            return f"{name}({', '.join(parts)}){one_of_suffix} [{kind}] - {desc}"
+        return str(tool_item)
+
+    @staticmethod
+    def compact_observation_result(res: Any, max_items: int = 15) -> Any:
+        """Preserve up to 15 entity items from read tool results while capping long text fields."""
+        if not isinstance(res, dict):
+            return res
+        out: Dict[str, Any] = {}
+        for k, v in res.items():
+            if isinstance(v, list):
+                trimmed = []
+                for item in v[:max_items]:
+                    if isinstance(item, dict):
+                        trimmed.append({
+                            ik: (iv[:90] if isinstance(iv, str) and len(iv) > 90 else iv)
+                            for ik, iv in item.items()
+                        })
+                    else:
+                        trimmed.append(item)
+                out[k] = trimmed
+            elif isinstance(v, str) and len(v) > 180:
+                out[k] = v[:180]
+            else:
+                out[k] = v
+        return out
 
     @staticmethod
     def format_conversation_history(
@@ -89,35 +187,12 @@ class Stage2POMDPPlanner:
                 entry["tool_calls"] = turn["tool_calls"]
             if turn.get("tool_results"):
                 entry["tool_results"] = [
-                    Stage2POMDPPlanner.compact_observation_result(r, max_items=4)
+                    Stage2POMDPPlanner.compact_observation_result(r, max_items=8)
                     for r in turn["tool_results"]
                 ]
             if entry:
                 compact.append(entry)
         return compact
-
-    @staticmethod
-    def compact_observation_result(res: Any, max_items: int = 6) -> Any:
-        if not isinstance(res, dict):
-            return res
-        out: Dict[str, Any] = {}
-        for k, v in res.items():
-            if isinstance(v, list):
-                trimmed = []
-                for item in v[:max_items]:
-                    if isinstance(item, dict):
-                        trimmed.append({
-                            ik: (iv[:75] if isinstance(iv, str) and len(iv) > 75 else iv)
-                            for ik, iv in item.items()
-                        })
-                    else:
-                        trimmed.append(item)
-                out[k] = trimmed
-            elif isinstance(v, str) and len(v) > 160:
-                out[k] = v[:160]
-            else:
-                out[k] = v
-        return out
 
     @classmethod
     def build_unified_chat_messages(
@@ -125,11 +200,11 @@ class Stage2POMDPPlanner:
         utterance: str,
         context: Dict[str, Any],
         conversation_history: List[Dict[str, Any]],
-        pruned_schemas: List[Dict[str, Any]],
+        pruned_schemas: List[Union[ToolSpec, Dict[str, Any], str]],
         step_history: List[Dict[str, Any]],
         step_idx: int,
     ) -> List[Dict[str, str]]:
-        """Single unified ChatML prompt template shared identically by SFT Training and Inference."""
+        """Single unified V3 ChatML prompt template shared identically by SFT Training and Inference."""
         installed_raw = context.get("installed_apps")
         if isinstance(installed_raw, dict):
             installed_apps = list(installed_raw.keys())
@@ -138,19 +213,27 @@ class Stage2POMDPPlanner:
         else:
             installed_apps = []
 
-        ctx_clean = {
-            "current_time": context.get("current_time"),
+        current_time = context.get("current_time")
+        cal_ctx = cls.build_calendar_context(current_time)
+
+        ctx_clean: Dict[str, Any] = {
+            "current_time": current_time,
+            "weekday": cal_ctx.get("weekday", ""),
+            "calendar_14d": cal_ctx.get("calendar_14d", ""),
             "timezone": context.get("timezone", "Asia/Ho_Chi_Minh"),
             "location": context.get("location") or context.get("current_location"),
             "user_profile": context.get("user_profile") or {},
             "installed_apps": installed_apps,
         }
         conv_hist = cls.format_conversation_history(conversation_history, max_turns=4)
+        tool_lines = [cls.format_tool_signature(t) for t in (pruned_schemas or [])]
+        tools_block = "\n".join(tool_lines)
+
         user_content = (
             f"Khẩu lệnh: {utterance}\n"
             f"Lịch sử hội thoại trước đó: {json.dumps(conv_hist, ensure_ascii=False)}\n"
             f"Ngữ cảnh: {json.dumps(ctx_clean, ensure_ascii=False)}\n"
-            f"Lược đồ công cụ khả dụng: {json.dumps(pruned_schemas, ensure_ascii=False)}\n"
+            f"Danh sách công cụ khả dụng:\n{tools_block}\n"
             f"Lịch sử thực thi đến bước hiện tại: {json.dumps(step_history, ensure_ascii=False)}\n"
             f"Bước quyết định: {step_idx}"
         )
@@ -257,9 +340,9 @@ class Stage2POMDPPlanner:
             self._llm_model = None
             self._llm_tokenizer = None
 
-    def _build_step_history_dicts(self, belief_state: BeliefState, max_items: int = 6) -> List[Dict[str, Any]]:
+    def _build_step_history_dicts(self, belief_state: BeliefState, max_items: int = 15) -> List[Dict[str, Any]]:
         history_so_far: List[Dict[str, Any]] = []
-        for s in belief_state.steps[-5:]:
+        for s in belief_state.steps[-6:]:
             if s.was_committed_to_env:
                 history_so_far.append({
                     "step_idx": s.step_idx,
@@ -281,11 +364,8 @@ class Stage2POMDPPlanner:
         few_shot_examples: List[Dict[str, Any]],
         step_idx: int,
     ) -> Dict[str, Any]:
-        schemas_list = [
-            self._schema_serializer.to_compact_json(t, compact_descriptions=True)
-            for t in pruned_tools
-        ]
-        step_history = self._build_step_history_dicts(belief_state, max_items=6)
+        tool_sigs = [self.format_tool_signature(t) for t in pruned_tools]
+        step_history = self._build_step_history_dicts(belief_state, max_items=15)
         ctx_dict = {
             "current_time": belief_state.current_time,
             "timezone": belief_state.timezone,
@@ -297,7 +377,7 @@ class Stage2POMDPPlanner:
             utterance=belief_state.normalized_utterance,
             context=ctx_dict,
             conversation_history=belief_state.conversation_history,
-            pruned_schemas=schemas_list,
+            pruned_schemas=tool_sigs,
             step_history=step_history,
             step_idx=step_idx,
         )
@@ -305,7 +385,7 @@ class Stage2POMDPPlanner:
             "system_prompt": messages[0]["content"],
             "user_prompt": messages[1]["content"],
             "messages": messages,
-            "schemas": schemas_list,
+            "schemas": tool_sigs,
             "step_history": step_history,
             "context": ctx_dict,
         }
@@ -355,11 +435,11 @@ class Stage2POMDPPlanner:
                                     return True
                     return False
 
-            chosen_schemas = list(prompt_bundle["schemas"])
+            chosen_sigs = list(prompt_bundle["schemas"])
             chosen_hist = list(prompt_bundle["step_history"])
             ctx_dict = prompt_bundle["context"]
 
-            def _encode_messages(sc_list: List[Dict[str, Any]], h_list: List[Dict[str, Any]]) -> Dict[str, Any]:
+            def _encode_messages(sc_list: List[str], h_list: List[Dict[str, Any]]) -> Dict[str, Any]:
                 msgs = self.build_unified_chat_messages(
                     utterance=belief_state.normalized_utterance,
                     context=ctx_dict,
@@ -371,17 +451,19 @@ class Stage2POMDPPlanner:
                 txt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
                 return tok(txt, return_tensors="pt")
 
-            # Co giãn schema để bảo toàn 100% Lịch sử & Bước quyết định ở cuối prompt
-            inputs = _encode_messages(chosen_schemas, chosen_hist)
-            while inputs["input_ids"].shape[1] > self.max_prompt_tokens and len(chosen_schemas) > 4:
-                non_meta = [s for s in chosen_schemas if s.get("name") != "sys.ask_missing_info"]
-                meta_s = [s for s in chosen_schemas if s.get("name") == "sys.ask_missing_info"]
-                chosen_schemas = non_meta[:-2] + meta_s
-                inputs = _encode_messages(chosen_schemas, chosen_hist)
-
+            # Chỉ co gọn lịch sử quan sát trước nếu hiếm hoi vượt max_prompt_tokens (giữ trọn danh sách công cụ)
+            inputs = _encode_messages(chosen_sigs, chosen_hist)
             if inputs["input_ids"].shape[1] > self.max_prompt_tokens:
-                chosen_hist = self._build_step_history_dicts(belief_state, max_items=2)[-2:]
-                inputs = _encode_messages(chosen_schemas, chosen_hist)
+                chosen_hist = self._build_step_history_dicts(belief_state, max_items=8)[-4:]
+                inputs = _encode_messages(chosen_sigs, chosen_hist)
+            if inputs["input_ids"].shape[1] > self.max_prompt_tokens:
+                chosen_hist = self._build_step_history_dicts(belief_state, max_items=4)[-3:]
+                inputs = _encode_messages(chosen_sigs, chosen_hist)
+            while inputs["input_ids"].shape[1] > self.max_prompt_tokens and len(chosen_sigs) > 8:
+                non_meta = [s for s in chosen_sigs if not s.startswith("sys.ask_missing_info")]
+                meta_s = [s for s in chosen_sigs if s.startswith("sys.ask_missing_info")]
+                chosen_sigs = non_meta[:-4] + meta_s
+                inputs = _encode_messages(chosen_sigs, chosen_hist)
 
             prompt_len = int(inputs["input_ids"].shape[1])
             if torch.cuda.is_available():
@@ -441,7 +523,6 @@ class Stage2POMDPPlanner:
         if not isinstance(data, dict):
             return None
 
-        # Bỏ qua trường hợp ảo giác chép lại context {"current_time": ...}
         if "current_time" in data and "action_type" not in data and "tool_name" not in data:
             return None
 
@@ -568,7 +649,6 @@ class Stage2POMDPPlanner:
                 if k.startswith(f"{app_prefix}."):
                     candidates.extend(items)
 
-        # Khóa chặt loại thiết bị cho các hàm smart_home.*_set
         allowed_types = SMART_HOME_TOOL_TYPES.get(tool_name)
         if allowed_types:
             typed_cands = []
@@ -727,7 +807,6 @@ class Stage2POMDPPlanner:
             score = 0.0
             t_name = spec.name.lower()
 
-            # Chặn fallback tự gọi hàm phá hủy nếu khẩu lệnh không có từ khóa xóa/hủy
             if any(w in t_name for w in ("delete", "remove", "cancel")) and not any(
                 w in lower for w in ("xóa", "hủy", "huỷ", "bỏ", "dừng")
             ):
