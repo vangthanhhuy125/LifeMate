@@ -1,11 +1,14 @@
-"""Stage 2: State-Grounded POMDP Policy Planner with Expected Utility & LLM Integration."""
+"""Stage 2: State-Grounded POMDP Policy Planner with Unified ChatML & Expected Utility."""
 
+import inspect
 import json
 import re
 import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.modules.dynamic_schema_pruner import APP_ALIASES
+from src.modules.schema_pruner import SchemaPruner
 from src.utils.pomdp_types import (
     ActionType,
     BeliefState,
@@ -15,9 +18,24 @@ from src.utils.pomdp_types import (
 )
 from src.utils.token_budget import TokenBudgetManager
 
+UNIFIED_SYSTEM_PROMPT = (
+    "Bạn là LifeMate AI Agent hướng tác vụ tiếng Việt theo mô hình POMDP. "
+    "Hãy phân tích khẩu lệnh, lịch sử hội thoại, ngữ cảnh thiết bị, lược đồ công cụ khả dụng "
+    "và lịch sử thực thi để xuất ra DUY NHẤT một đối tượng JSON hành động tiếp theo "
+    "(CALL_TOOL, ASK_MISSING, hoặc TERMINATE)."
+)
+
+SMART_HOME_TOOL_TYPES: Dict[str, Tuple[str, ...]] = {
+    "smart_home.light_set": ("light", "lamp"),
+    "smart_home.fan_set": ("fan",),
+    "smart_home.climate_set": ("climate", "ac", "air_conditioner"),
+    "smart_home.switch_set": ("switch", "plug", "socket"),
+    "smart_home.curtain_set": ("curtain", "blind"),
+}
+
 
 class Stage2POMDPPlanner:
-    """Computes POMDP action decisions over BeliefState $b_k$ via LLM and Utility Grounding."""
+    """Computes POMDP action decisions over BeliefState b_k via Unified ChatML LLM and Utility Grounding."""
 
     def __init__(self, config: Dict[str, Any]) -> None:
         self.config = config
@@ -25,16 +43,13 @@ class Stage2POMDPPlanner:
         hw_cfg = config.get("hardware_constraints", {})
 
         self.model_name_or_path = str(
-            plan_cfg.get("llm_model_name_or_path", "models/Qwen2.5-3B-Instruct")
+            plan_cfg.get("llm_model_name_or_path", "Qwen/Qwen2.5-3B-Instruct")
         )
         self.lora_adapter_path = str(plan_cfg.get("lora_adapter_path", "artifacts/lora_adapter"))
         self.backend = str(plan_cfg.get("backend", "heuristic_or_hf"))
-        self.temperature = float(plan_cfg.get("temperature", 0.0))
-        self.do_sample = bool(plan_cfg.get("do_sample", False))
-        self.max_new_tokens = int(plan_cfg.get("max_new_tokens", 384))
-        self.enable_constrained_decoding = bool(
-            plan_cfg.get("enable_constrained_decoding", True)
-        )
+        self.max_new_tokens = int(plan_cfg.get("max_new_tokens", 220))
+        self.max_prompt_tokens = int(plan_cfg.get("max_prompt_tokens", 2048))
+        self.use_heuristic_fallback = bool(plan_cfg.get("use_heuristic_fallback", True))
         self.info_gain_read_bonus = float(plan_cfg.get("info_gain_read_bonus", 0.35))
         self.missing_param_ask_threshold = float(
             plan_cfg.get("missing_param_ask_threshold", 0.70)
@@ -45,66 +60,219 @@ class Stage2POMDPPlanner:
             safe_prompt_tokens=int(hw_cfg.get("safe_prompt_tokens", 12288)),
             reserved_generation_tokens=self.max_new_tokens,
         )
-
-        self.system_prompt = self._load_text_file(
-            plan_cfg.get("system_prompt_path", "configs/prompts/policy_system_prompt.txt")
-        )
-        self.policy_template = self._load_text_file(
-            plan_cfg.get("policy_prompt_path", "configs/prompts/pomdp_policy_prompt.txt")
-        )
+        self._schema_serializer = SchemaPruner()
 
         self._llm_model = None
         self._llm_tokenizer = None
+        self._eos_token_ids: List[int] = []
         self._llm_load_attempted = False
-
-    @staticmethod
-    def _load_text_file(path_str: str) -> str:
-        path = Path(path_str)
-        if path.exists():
-            return path.read_text(encoding="utf-8").strip()
-        return ""
 
     @staticmethod
     def _norm(text: str) -> str:
         return unicodedata.normalize("NFC", str(text).strip())
 
+    @staticmethod
+    def format_conversation_history(
+        history: List[Dict[str, Any]], max_turns: int = 4
+    ) -> List[Dict[str, Any]]:
+        compact: List[Dict[str, Any]] = []
+        for turn in (history or [])[-max_turns:]:
+            if not isinstance(turn, dict):
+                continue
+            entry: Dict[str, Any] = {}
+            if turn.get("role"):
+                entry["role"] = str(turn["role"])
+            txt = turn.get("content") or turn.get("text") or turn.get("audio_text")
+            if txt:
+                entry["text"] = unicodedata.normalize("NFC", str(txt).strip())[:180]
+            if turn.get("tool_calls"):
+                entry["tool_calls"] = turn["tool_calls"]
+            if turn.get("tool_results"):
+                entry["tool_results"] = [
+                    Stage2POMDPPlanner.compact_observation_result(r, max_items=4)
+                    for r in turn["tool_results"]
+                ]
+            if entry:
+                compact.append(entry)
+        return compact
+
+    @staticmethod
+    def compact_observation_result(res: Any, max_items: int = 6) -> Any:
+        if not isinstance(res, dict):
+            return res
+        out: Dict[str, Any] = {}
+        for k, v in res.items():
+            if isinstance(v, list):
+                trimmed = []
+                for item in v[:max_items]:
+                    if isinstance(item, dict):
+                        trimmed.append({
+                            ik: (iv[:75] if isinstance(iv, str) and len(iv) > 75 else iv)
+                            for ik, iv in item.items()
+                        })
+                    else:
+                        trimmed.append(item)
+                out[k] = trimmed
+            elif isinstance(v, str) and len(v) > 160:
+                out[k] = v[:160]
+            else:
+                out[k] = v
+        return out
+
+    @classmethod
+    def build_unified_chat_messages(
+        cls,
+        utterance: str,
+        context: Dict[str, Any],
+        conversation_history: List[Dict[str, Any]],
+        pruned_schemas: List[Dict[str, Any]],
+        step_history: List[Dict[str, Any]],
+        step_idx: int,
+    ) -> List[Dict[str, str]]:
+        """Single unified ChatML prompt template shared identically by SFT Training and Inference."""
+        installed_raw = context.get("installed_apps")
+        if isinstance(installed_raw, dict):
+            installed_apps = list(installed_raw.keys())
+        elif isinstance(installed_raw, list):
+            installed_apps = [str(x) for x in installed_raw]
+        else:
+            installed_apps = []
+
+        ctx_clean = {
+            "current_time": context.get("current_time"),
+            "timezone": context.get("timezone", "Asia/Ho_Chi_Minh"),
+            "location": context.get("location") or context.get("current_location"),
+            "user_profile": context.get("user_profile") or {},
+            "installed_apps": installed_apps,
+        }
+        conv_hist = cls.format_conversation_history(conversation_history, max_turns=4)
+        user_content = (
+            f"Khẩu lệnh: {utterance}\n"
+            f"Lịch sử hội thoại trước đó: {json.dumps(conv_hist, ensure_ascii=False)}\n"
+            f"Ngữ cảnh: {json.dumps(ctx_clean, ensure_ascii=False)}\n"
+            f"Lược đồ công cụ khả dụng: {json.dumps(pruned_schemas, ensure_ascii=False)}\n"
+            f"Lịch sử thực thi đến bước hiện tại: {json.dumps(step_history, ensure_ascii=False)}\n"
+            f"Bước quyết định: {step_idx}"
+        )
+        return [
+            {"role": "system", "content": UNIFIED_SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ]
+
+    def attach_loaded_llm(self, model: Any, tokenizer: Any) -> None:
+        """Allow external scripts (e.g. Colab evaluator) to inject a pre-loaded FP16/merged model."""
+        self._llm_model = model
+        self._llm_tokenizer = tokenizer
+        self._llm_load_attempted = True
+        self._eos_token_ids = self._collect_eos_ids(tokenizer)
+
+    @staticmethod
+    def _collect_eos_ids(tokenizer: Any) -> List[int]:
+        eos_ids: List[int] = []
+        if tokenizer.eos_token_id is not None:
+            eos_ids.append(int(tokenizer.eos_token_id))
+        for tok_s in ("<|im_end|>", "<|endoftext|>"):
+            tid = tokenizer.convert_tokens_to_ids(tok_s)
+            if isinstance(tid, int) and tid >= 0 and tid not in eos_ids:
+                eos_ids.append(tid)
+        return eos_ids
+
     def _lazy_init_llm(self) -> None:
-        """Lazily load local HuggingFace LLM (+ optional LoRA adapter) when weights exist on disk."""
         if self._llm_load_attempted or self.backend == "heuristic_only":
             return
         self._llm_load_attempted = True
 
-        model_path = Path(self.model_name_or_path)
-        if not model_path.exists():
+        model_src = self.model_name_or_path
+        is_local = Path(model_src).exists()
+        if not is_local and "/" not in model_src:
             return
 
         try:
             import torch
-            from transformers import AutoModelForCausalLM, AutoTokenizer
+            from peft import PeftModel
+            from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
-            self._llm_tokenizer = AutoTokenizer.from_pretrained(
-                str(model_path), local_files_only=True, trust_remote_code=True
+            tok = AutoTokenizer.from_pretrained(
+                model_src, local_files_only=is_local, trust_remote_code=True
             )
-            dtype = torch.float16 if torch.cuda.is_available() else torch.float32
-            model = AutoModelForCausalLM.from_pretrained(
-                str(model_path),
-                local_files_only=True,
-                torch_dtype=dtype,
-                device_map="auto" if torch.cuda.is_available() else None,
-                trust_remote_code=True,
+            if tok.pad_token is None:
+                tok.pad_token = tok.eos_token
+
+            vram_gb = (
+                torch.cuda.get_device_properties(0).total_memory / 1e9
+                if torch.cuda.is_available()
+                else 0.0
+            )
+            dtype_kw = (
+                "dtype"
+                if "dtype" in inspect.signature(AutoModelForCausalLM.from_pretrained).parameters
+                else "torch_dtype"
             )
 
-            lora_path = Path(self.lora_adapter_path)
-            if lora_path.exists() and (lora_path / "adapter_config.json").exists():
-                from peft import PeftModel
-
-                model = PeftModel.from_pretrained(model, str(lora_path), is_trainable=False)
+            if torch.cuda.is_available() and vram_gb >= 11.0:
+                model = AutoModelForCausalLM.from_pretrained(
+                    model_src,
+                    local_files_only=is_local,
+                    **{dtype_kw: torch.float16},
+                    device_map={"": 0},
+                    trust_remote_code=True,
+                )
+                lora_path = Path(self.lora_adapter_path)
+                if lora_path.exists() and (lora_path / "adapter_config.json").exists():
+                    peft_m = PeftModel.from_pretrained(model, str(lora_path), is_trainable=False)
+                    model = peft_m.merge_and_unload()
+            elif torch.cuda.is_available():
+                bnb = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_compute_dtype=torch.float16,
+                    bnb_4bit_use_double_quant=True,
+                )
+                model = AutoModelForCausalLM.from_pretrained(
+                    model_src,
+                    local_files_only=is_local,
+                    quantization_config=bnb,
+                    device_map="auto",
+                    trust_remote_code=True,
+                )
+                lora_path = Path(self.lora_adapter_path)
+                if lora_path.exists() and (lora_path / "adapter_config.json").exists():
+                    model = PeftModel.from_pretrained(model, str(lora_path), is_trainable=False)
+            else:
+                model = AutoModelForCausalLM.from_pretrained(
+                    model_src, local_files_only=is_local, trust_remote_code=True
+                )
 
             model.eval()
+            if hasattr(model, "generation_config") and model.generation_config is not None:
+                model.generation_config.do_sample = False
+                for attr in ("temperature", "top_p", "top_k"):
+                    if hasattr(model.generation_config, attr):
+                        setattr(model.generation_config, attr, None)
+
             self._llm_model = model
+            self._llm_tokenizer = tok
+            self._eos_token_ids = self._collect_eos_ids(tok)
         except Exception:
             self._llm_model = None
             self._llm_tokenizer = None
+
+    def _build_step_history_dicts(self, belief_state: BeliefState, max_items: int = 6) -> List[Dict[str, Any]]:
+        history_so_far: List[Dict[str, Any]] = []
+        for s in belief_state.steps[-5:]:
+            if s.was_committed_to_env:
+                history_so_far.append({
+                    "step_idx": s.step_idx,
+                    "tool_call": {"name": s.action.tool_name, "arguments": s.action.arguments},
+                    "tool_result": self.compact_observation_result(s.observation.result, max_items=max_items),
+                })
+            elif not s.observation.ok:
+                history_so_far.append({
+                    "step_idx": s.step_idx,
+                    "rejected_call": {"name": s.action.tool_name, "arguments": s.action.arguments},
+                    "validation_error": str(s.observation.error or "")[:140],
+                })
+        return history_so_far
 
     def build_step_prompt(
         self,
@@ -113,149 +281,281 @@ class Stage2POMDPPlanner:
         few_shot_examples: List[Dict[str, Any]],
         step_idx: int,
     ) -> Dict[str, Any]:
-        """Construct the token-budgeted POMDP prompt for step $k$."""
         schemas_list = [
-            {
-                "name": t.name,
-                "kind": t.kind,
-                "description": t.description,
-                "parameters": t.parameters,
-                "required": t.required_params,
-                "x_ref": t.xref_params,
-                "x_one_of": t.one_of_groups,
-            }
+            self._schema_serializer.to_compact_json(t, compact_descriptions=True)
             for t in pruned_tools
         ]
-
-        history_lines: List[str] = []
-        for s in belief_state.steps:
-            status = "OK" if s.observation.ok else f"ERROR ({s.observation.error})"
-            history_lines.append(
-                f"Step {s.step_idx}: Action={s.action.tool_name}({json.dumps(s.action.arguments, ensure_ascii=False)}) -> {status} | Obs={json.dumps(s.observation.result, ensure_ascii=False)}"
-            )
-
-        context_summary = json.dumps(
-            {
-                "current_time": belief_state.current_time,
-                "timezone": belief_state.timezone,
-                "current_location": belief_state.current_location,
-                "user_profile": belief_state.user_profile,
-                "installed_apps": belief_state.installed_apps,
-            },
-            ensure_ascii=False,
-        )
-
-        budgeted = self.token_budget.fit_components(
-            system_prompt=self.system_prompt,
-            context_block=context_summary,
-            schemas=schemas_list,
-            few_shot_examples=few_shot_examples,
-            step_history=history_lines,
-        )
-
-        prompt_body = self.policy_template.format(
-            current_time=belief_state.current_time,
-            timezone=belief_state.timezone,
-            current_location=belief_state.current_location or "Không rõ",
-            user_profile=json.dumps(belief_state.user_profile, ensure_ascii=False),
-            installed_apps=json.dumps(belief_state.installed_apps, ensure_ascii=False),
-            few_shot_examples=json.dumps(budgeted["few_shot_examples"], ensure_ascii=False, indent=2),
-            pruned_schemas=json.dumps(budgeted["schemas"], ensure_ascii=False, indent=2),
-            raw_utterance=belief_state.raw_utterance,
-            normalized_utterance=belief_state.normalized_utterance,
-            extracted_clues=json.dumps(belief_state.extracted_clues, ensure_ascii=False),
-            known_entities=json.dumps(belief_state.known_entities, ensure_ascii=False),
-            step_history="\n".join(budgeted["step_history"]) if budgeted["step_history"] else "Chưa có bước thực thi nào.",
+        step_history = self._build_step_history_dicts(belief_state, max_items=6)
+        ctx_dict = {
+            "current_time": belief_state.current_time,
+            "timezone": belief_state.timezone,
+            "location": belief_state.current_location,
+            "user_profile": belief_state.user_profile,
+            "installed_apps": belief_state.installed_apps,
+        }
+        messages = self.build_unified_chat_messages(
+            utterance=belief_state.normalized_utterance,
+            context=ctx_dict,
+            conversation_history=belief_state.conversation_history,
+            pruned_schemas=schemas_list,
+            step_history=step_history,
             step_idx=step_idx,
         )
-
         return {
-            "system_prompt": self.system_prompt,
-            "user_prompt": prompt_body,
-            "estimated_tokens": budgeted["estimated_prompt_tokens"],
-            "within_budget": budgeted["within_budget"],
+            "system_prompt": messages[0]["content"],
+            "user_prompt": messages[1]["content"],
+            "messages": messages,
+            "schemas": schemas_list,
+            "step_history": step_history,
+            "context": ctx_dict,
         }
 
-    def _generate_with_llm(self, system_prompt: str, user_prompt: str) -> Optional[POMDPAction]:
-        """Run deterministic greedy decoding on the local LLM and parse the JSON decision."""
+    def _generate_with_llm(
+        self, belief_state: BeliefState, prompt_bundle: Dict[str, Any], step_idx: int
+    ) -> Optional[POMDPAction]:
         self._lazy_init_llm()
         if self._llm_model is None or self._llm_tokenizer is None:
             return None
 
         try:
             import torch
+            from transformers import StoppingCriteria, StoppingCriteriaList
 
-            messages = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ]
-            if hasattr(self._llm_tokenizer, "apply_chat_template"):
-                full_text = self._llm_tokenizer.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=True
+            tok = self._llm_tokenizer
+
+            class _BalancedJSONStop(StoppingCriteria):
+                def __init__(self, prompt_len: int) -> None:
+                    self.prompt_len = prompt_len
+
+                def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
+                    gen_ids = input_ids[0, self.prompt_len :]
+                    if gen_ids.shape[0] < 6:
+                        return False
+                    txt = tok.decode(gen_ids, skip_special_tokens=True)
+                    start = txt.find("{")
+                    if start == -1:
+                        return False
+                    depth, in_str, esc = 0, False, False
+                    for ch in txt[start:]:
+                        if in_str:
+                            if esc:
+                                esc = False
+                            elif ch == "\\":
+                                esc = True
+                            elif ch == '"':
+                                in_str = False
+                        else:
+                            if ch == '"':
+                                in_str = True
+                            elif ch == "{":
+                                depth += 1
+                            elif ch == "}":
+                                depth -= 1
+                                if depth == 0:
+                                    return True
+                    return False
+
+            chosen_schemas = list(prompt_bundle["schemas"])
+            chosen_hist = list(prompt_bundle["step_history"])
+            ctx_dict = prompt_bundle["context"]
+
+            def _encode_messages(sc_list: List[Dict[str, Any]], h_list: List[Dict[str, Any]]) -> Dict[str, Any]:
+                msgs = self.build_unified_chat_messages(
+                    utterance=belief_state.normalized_utterance,
+                    context=ctx_dict,
+                    conversation_history=belief_state.conversation_history,
+                    pruned_schemas=sc_list,
+                    step_history=h_list,
+                    step_idx=step_idx,
                 )
-            else:
-                full_text = f"{system_prompt}\n\n{user_prompt}\n\nJSON:"
+                txt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+                return tok(txt, return_tensors="pt")
 
-            inputs = self._llm_tokenizer(full_text, return_tensors="pt")
+            # Co giãn schema để bảo toàn 100% Lịch sử & Bước quyết định ở cuối prompt
+            inputs = _encode_messages(chosen_schemas, chosen_hist)
+            while inputs["input_ids"].shape[1] > self.max_prompt_tokens and len(chosen_schemas) > 4:
+                non_meta = [s for s in chosen_schemas if s.get("name") != "sys.ask_missing_info"]
+                meta_s = [s for s in chosen_schemas if s.get("name") == "sys.ask_missing_info"]
+                chosen_schemas = non_meta[:-2] + meta_s
+                inputs = _encode_messages(chosen_schemas, chosen_hist)
+
+            if inputs["input_ids"].shape[1] > self.max_prompt_tokens:
+                chosen_hist = self._build_step_history_dicts(belief_state, max_items=2)[-2:]
+                inputs = _encode_messages(chosen_schemas, chosen_hist)
+
+            prompt_len = int(inputs["input_ids"].shape[1])
             if torch.cuda.is_available():
                 inputs = {k: v.to(self._llm_model.device) for k, v in inputs.items()}
 
-            with torch.no_grad():
+            stop_criteria = StoppingCriteriaList([_BalancedJSONStop(prompt_len)])
+            with torch.inference_mode():
                 outputs = self._llm_model.generate(
                     **inputs,
                     max_new_tokens=self.max_new_tokens,
                     do_sample=False,
                     num_beams=1,
-                    pad_token_id=self._llm_tokenizer.eos_token_id,
+                    repetition_penalty=1.05,
+                    use_cache=True,
+                    eos_token_id=self._eos_token_ids or tok.eos_token_id,
+                    pad_token_id=tok.eos_token_id,
+                    stopping_criteria=stop_criteria,
                 )
-            gen_ids = outputs[0][inputs["input_ids"].shape[1] :]
-            raw_output = self._llm_tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+
+            gen_ids = outputs[0][prompt_len:]
+            raw_output = tok.decode(gen_ids, skip_special_tokens=True).strip()
+            del inputs, outputs, gen_ids
             return self.parse_llm_json_output(raw_output)
         except Exception:
             return None
 
     @classmethod
     def parse_llm_json_output(cls, raw_output: str) -> Optional[POMDPAction]:
-        """Extract and validate a structured `POMDPAction` from LLM text output."""
+        """Extract first valid JSON object using non-greedy raw_decode with safe brace recovery."""
         if not raw_output:
             return None
-        match = re.search(r"\{.*\}", raw_output, flags=re.DOTALL)
-        if not match:
-            return None
-        try:
-            data = json.loads(match.group(0))
-            if not isinstance(data, dict):
-                return None
-            act_str = str(data.get("action_type", "CALL_TOOL")).upper()
-            tool_name = data.get("tool_name") or data.get("name")
-            args = data.get("arguments") or {}
-            thought = str(data.get("thought", ""))
+        decoder = json.JSONDecoder()
+        data = None
 
-            if act_str == "TERMINATE" or not tool_name:
-                return POMDPAction(action_type=ActionType.TERMINATE, thought=thought)
-            if act_str == "ASK_MISSING" or tool_name == "sys.ask_missing_info":
-                return POMDPAction(
-                    action_type=ActionType.ASK_MISSING,
-                    tool_name="sys.ask_missing_info",
-                    arguments=dict(args) if isinstance(args, dict) else {},
-                    thought=thought,
-                )
+        for m in re.finditer(r"\{", raw_output):
+            try:
+                obj, _ = decoder.raw_decode(raw_output, m.start())
+                if isinstance(obj, dict):
+                    data = obj
+                    break
+            except Exception:
+                continue
+
+        if data is None:
+            start = raw_output.find("{")
+            if start != -1:
+                frag = raw_output[start:].strip().rstrip(",")
+                for suffix in ("}", "}}", '"}', '"}}'):
+                    try:
+                        obj = json.loads(frag + suffix)
+                        if isinstance(obj, dict):
+                            data = obj
+                            break
+                    except Exception:
+                        continue
+
+        if not isinstance(data, dict):
+            return None
+
+        # Bỏ qua trường hợp ảo giác chép lại context {"current_time": ...}
+        if "current_time" in data and "action_type" not in data and "tool_name" not in data:
+            return None
+
+        act_str = str(data.get("action_type", "CALL_TOOL")).upper()
+        tool_name = data.get("tool_name") or data.get("name")
+        args = data.get("arguments") or {}
+        thought = str(data.get("thought", ""))
+
+        if act_str == "TERMINATE" or not tool_name:
+            return POMDPAction(action_type=ActionType.TERMINATE, thought=thought)
+        if act_str == "ASK_MISSING" or tool_name == "sys.ask_missing_info":
             return POMDPAction(
-                action_type=ActionType.CALL_TOOL,
-                tool_name=str(tool_name),
+                action_type=ActionType.ASK_MISSING,
+                tool_name="sys.ask_missing_info",
                 arguments=dict(args) if isinstance(args, dict) else {},
                 thought=thought,
             )
-        except Exception:
+        return POMDPAction(
+            action_type=ActionType.CALL_TOOL,
+            tool_name=unicodedata.normalize("NFC", str(tool_name)),
+            arguments=dict(args) if isinstance(args, dict) else {},
+            thought=thought,
+        )
+
+    @staticmethod
+    def _resolve_tool_name(name: str, tools_map: Dict[str, ToolSpec]) -> Optional[str]:
+        if name in tools_map:
+            return name
+        if "." in name:
+            prefix, rest = name.split(".", 1)
+            cand = f"{APP_ALIASES.get(prefix, prefix)}.{rest}"
+            if cand in tools_map:
+                return cand
+        return None
+
+    def sanitize_action(
+        self, action: Optional[POMDPAction], tools_map: Dict[str, ToolSpec]
+    ) -> Optional[POMDPAction]:
+        if action is None or action.action_type == ActionType.TERMINATE:
+            return action
+
+        if action.action_type == ActionType.ASK_MISSING or action.tool_name == "sys.ask_missing_info":
+            args = dict(action.arguments or {})
+            raw_target = str(args.get("tool_name") or "").strip()
+            raw_params = args.get("params")
+            if isinstance(raw_params, str):
+                raw_params = [raw_params]
+            elif not isinstance(raw_params, list):
+                raw_params = []
+
+            target_tool = self._resolve_tool_name(raw_target, tools_map)
+            if not target_tool or target_tool == "sys.ask_missing_info":
+                return None
+
+            spec = tools_map[target_tool]
+            valid_props = set((spec.parameters.get("properties") or {}).keys())
+            clean_params = [p for p in raw_params if isinstance(p, str) and p in valid_props]
+            if not clean_params:
+                clean_params = list(spec.required_params) or (
+                    list(spec.one_of_groups[0]) if spec.one_of_groups else []
+                )
+            if not clean_params:
+                return None
+            return POMDPAction(
+                action_type=ActionType.ASK_MISSING,
+                tool_name="sys.ask_missing_info",
+                arguments={"tool_name": target_tool, "params": clean_params},
+                thought=action.thought,
+            )
+
+        resolved = self._resolve_tool_name(action.tool_name or "", tools_map)
+        if not resolved:
             return None
+        spec = tools_map[resolved]
+        props = spec.parameters.get("properties") or {}
+        clean_args: Dict[str, Any] = {}
+        for k, v in (action.arguments or {}).items():
+            if k not in props or v is None:
+                continue
+            p_type = props[k].get("type") if isinstance(props[k], dict) else None
+            if p_type == "integer" and isinstance(v, (str, float)):
+                try:
+                    v = int(float(v))
+                except Exception:
+                    continue
+            elif p_type == "number" and isinstance(v, str):
+                try:
+                    v = float(v)
+                except Exception:
+                    continue
+            elif p_type == "boolean" and isinstance(v, str):
+                lv = v.strip().lower()
+                if lv in ("true", "1", "yes"):
+                    v = True
+                elif lv in ("false", "0", "no"):
+                    v = False
+            elif p_type == "array" and isinstance(v, str):
+                v = [v]
+            clean_args[k] = v
+
+        return POMDPAction(
+            action_type=ActionType.CALL_TOOL,
+            tool_name=resolved,
+            arguments=clean_args,
+            thought=action.thought,
+        )
 
     def _match_entity_from_belief(
         self,
         xref_target: str,
         belief_state: BeliefState,
         utterance_lower: str,
+        tool_name: str = "",
     ) -> List[Dict[str, Any]]:
-        """Match observed entities in `belief_state.known_entities` against utterance & clues."""
         candidates: List[Dict[str, Any]] = []
         if xref_target in belief_state.known_entities:
             candidates.extend(belief_state.known_entities[xref_target])
@@ -268,13 +568,23 @@ class Stage2POMDPPlanner:
                 if k.startswith(f"{app_prefix}."):
                     candidates.extend(items)
 
+        # Khóa chặt loại thiết bị cho các hàm smart_home.*_set
+        allowed_types = SMART_HOME_TOOL_TYPES.get(tool_name)
+        if allowed_types:
+            typed_cands = []
+            for ent in candidates:
+                e_type = str(ent.get("type") or "").lower()
+                e_id = str(ent.get("id") or ent.get("device_id") or "").lower()
+                if e_type in allowed_types or any(e_id.startswith(p) for p in allowed_types):
+                    typed_cands.append(ent)
+            candidates = typed_cands
+
         if not candidates:
             return []
 
         clues = belief_state.extracted_clues
         target_room = clues.get("room")
         target_floor = clues.get("floor")
-        target_dev_types = clues.get("device_types") or []
         target_recipient = (
             clues.get("recipient_name") or clues.get("recipient_relation_or_name") or ""
         ).lower()
@@ -284,7 +594,6 @@ class Stage2POMDPPlanner:
             score = 0.0
             ent_name = str(ent.get("name") or ent.get("title") or ent.get("label") or "").lower()
             ent_room = str(ent.get("room") or "").lower()
-            ent_type = str(ent.get("type") or "").lower()
             ent_floor = ent.get("floor")
             ent_rel = str(ent.get("relation") or "").lower()
 
@@ -296,26 +605,13 @@ class Stage2POMDPPlanner:
                 elif ent_room and ent_room != target_room.lower():
                     score -= 2.0
             if target_floor is not None and ent_floor is not None:
-                if int(ent_floor) == int(target_floor):
-                    score += 2.5
-                else:
-                    score -= 2.0
-            if target_dev_types:
-                if ent_type in target_dev_types:
-                    score += 2.0
-                elif any(dt in ent_name for dt in target_dev_types):
-                    score += 1.5
+                score += 2.5 if int(ent_floor) == int(target_floor) else -2.0
             if target_recipient:
-                if target_recipient == ent_name or target_recipient == ent_rel or target_recipient in ent_name:
+                if target_recipient in (ent_name, ent_rel) or target_recipient in ent_name:
                     score += 3.0
-
             scored.append((score, ent))
 
         scored.sort(key=lambda x: -x[0])
-        if not scored:
-            return []
-
-        # If user asked for "hết" / "tất cả" (e.g. "Tắt hết đèn tầng một"), return all positive matches
         if any(w in utterance_lower for w in ("tất cả", "hết", "toàn bộ")):
             positives = [item for sc, item in scored if sc > 0.0]
             if positives:
@@ -331,30 +627,22 @@ class Stage2POMDPPlanner:
         tool_spec: ToolSpec,
         belief_state: BeliefState,
     ) -> Tuple[Dict[str, Any], List[str], bool]:
-        """Ground tool arguments from `belief_state` clues, profile, and observed `x-ref` entities.
-
-        Returns:
-            Tuple of (arguments_dict, missing_required_params, needs_read_first).
-        """
         args: Dict[str, Any] = {}
         utterance = belief_state.normalized_utterance
         lower = utterance.lower()
         clues = belief_state.extracted_clues
         props = tool_spec.parameters.get("properties") or {}
-
         needs_read_first = False
 
-        # 1. Resolve x-ref parameters from observed environment entities
         for param_name, xref_target in tool_spec.xref_params.items():
-            matched_entities = self._match_entity_from_belief(xref_target, belief_state, lower)
+            matched_entities = self._match_entity_from_belief(
+                xref_target, belief_state, lower, tool_name=tool_spec.name
+            )
             if not matched_entities:
-                valid_ids = belief_state.get_valid_ids_for_xref(xref_target)
-                if not valid_ids:
+                if not belief_state.get_valid_ids_for_xref(xref_target):
                     needs_read_first = True
                 continue
 
-            # Pick the first matched entity whose ID hasn't already been used with this exact write tool
-            chosen_id: Optional[str] = None
             for ent in matched_entities:
                 cand_id = str(ent.get("id") or ent.get(param_name) or "")
                 if not cand_id:
@@ -367,13 +655,9 @@ class Stage2POMDPPlanner:
                     for s in belief_state.steps
                 )
                 if not already_called:
-                    chosen_id = cand_id
+                    args[param_name] = cand_id
                     break
 
-            if chosen_id:
-                args[param_name] = chosen_id
-
-        # 2. Populate domain parameters according to property definitions
         for prop_name, prop_def in props.items():
             if prop_name in args or not isinstance(prop_def, dict):
                 continue
@@ -389,7 +673,7 @@ class Stage2POMDPPlanner:
             elif p_lower == "mode":
                 if "ac_mode" in clues and (not enums or clues["ac_mode"] in enums):
                     args[prop_name] = clues["ac_mode"]
-                elif "cool" in enums and ("điều hòa" in lower or "máy lạnh" in lower or "ac" in lower):
+                elif "cool" in enums and any(w in lower for w in ("điều hòa", "máy lạnh", "ac")):
                     args[prop_name] = "cool"
             elif p_lower in ("brightness", "level", "volume") and "percentage_value" in clues:
                 args[prop_name] = int(clues["percentage_value"])
@@ -410,12 +694,10 @@ class Stage2POMDPPlanner:
                 if "reminder_title" in clues:
                     args[prop_name] = clues["reminder_title"]
 
-            # Carry over historical entities if relevant
             hist_key = f"history_{prop_name}"
             if prop_name not in args and hist_key in clues:
                 args[prop_name] = clues[hist_key]
 
-        # 3. Check missing required & x-one-of parameters
         missing: List[str] = []
         for req in tool_spec.required_params:
             if req not in args or args[req] is None or args[req] == "":
@@ -431,7 +713,6 @@ class Stage2POMDPPlanner:
     def _select_tool_matches_for_utterance(
         self, pruned_tools: List[ToolSpec], belief_state: BeliefState
     ) -> List[ToolSpec]:
-        """Rank write and read tools by semantic alignment with the utterance and clues."""
         lower = belief_state.normalized_utterance.lower()
         clues = belief_state.extracted_clues
         candidate_apps = set(belief_state.candidate_apps)
@@ -446,48 +727,44 @@ class Stage2POMDPPlanner:
             score = 0.0
             t_name = spec.name.lower()
 
-            # Smart home matching
+            # Chặn fallback tự gọi hàm phá hủy nếu khẩu lệnh không có từ khóa xóa/hủy
+            if any(w in t_name for w in ("delete", "remove", "cancel")) and not any(
+                w in lower for w in ("xóa", "hủy", "huỷ", "bỏ", "dừng")
+            ):
+                continue
+
             if spec.app == "smart_home":
                 dev_types = clues.get("device_types") or []
                 if ("ac" in dev_types or "temperature" in clues) and ("climate" in t_name or "ac" in t_name):
                     score += 4.0
                 if "light" in dev_types and "light" in t_name:
                     score += 4.0
-                if "fan" in dev_types and "fan" in t_name:
+                if "fan" in dev_types and "fan" in t_name and not any(
+                    neg in lower for neg in ("quạt thì không", "quạt khỏi", "quạt đừng", "không cần bật quạt")
+                ):
                     score += 4.0
                 if "curtain" in dev_types and "curtain" in t_name:
                     score += 4.0
-                if "tv" in dev_types and "tv" in t_name:
-                    score += 4.0
 
-            # Ride-hailing matching
-            if spec.app == "ride" and any(w in lower for w in ("đặt xe", "book xe", "gọi xe", "đón tôi")):
-                if "book" in t_name or "create" in t_name or "order" in t_name:
+            if spec.app == "ride_hailing" and any(w in lower for w in ("đặt xe", "book xe", "gọi xe", "đón tôi")):
+                if "book" in t_name or "quotes" in t_name:
                     score += 4.5
-
-            # Alarm & Reminder matching
-            if spec.app == "alarm" and "báo thức" in lower:
-                if "create" in t_name or "set" in t_name or "add" in t_name:
+            if spec.app == "alarm" and any(w in lower for w in ("báo thức", "alarm")):
+                if "create" in t_name or "update" in t_name:
                     score += 4.0
-            if spec.app == "reminder" and "nhắc" in lower:
-                if "create" in t_name or "set" in t_name or "add" in t_name:
+            if spec.app == "reminders" and "nhắc" in lower:
+                if "create" in t_name:
                     score += 4.0
-
-            # Banking matching
-            if spec.app == "banking":
-                if any(w in lower for w in ("chuyển tiền", "chuyển khoản", "chuyển cho")) and "transfer" in t_name:
+            if spec.app == "banking" and any(w in lower for w in ("chuyển tiền", "chuyển khoản", "chuyển cho")):
+                if "transfer" in t_name:
                     score += 4.0
-                if any(w in lower for w in ("hóa đơn", "tiền điện", "tiền nước", "thanh toán")) and ("bill" in t_name or "pay" in t_name):
+            if spec.app == "bill_payment" and any(w in lower for w in ("hóa đơn", "tiền điện", "tiền nước", "tiền mạng", "thanh toán")):
+                if "pay" in t_name or "list_bills" in t_name:
                     score += 4.0
-
-            # Music matching
             if spec.app == "music" and any(w in lower for w in ("playlist", "bài hát", "nhạc")):
-                if "playlist" in lower and "playlist" in t_name:
-                    score += 4.0
-                elif "play" in t_name:
-                    score += 3.0
+                if "play" in t_name:
+                    score += 3.5
 
-            # Generic lexical overlap with tool description
             for word in re.findall(r"\w+", spec.description.lower()):
                 if len(word) > 2 and word in lower:
                     score += 0.35
@@ -503,11 +780,10 @@ class Stage2POMDPPlanner:
         belief_state: BeliefState,
         pruned_tools: List[ToolSpec],
     ) -> POMDPAction:
-        """Compute optimal POMDP action $a_k = \\arg\\max_a Q(b_k, a)$ over candidate tools."""
         if belief_state.is_out_of_scope_likely:
             return POMDPAction(
                 action_type=ActionType.TERMINATE,
-                thought="Yêu cầu nằm ngoài phạm vi các ứng dụng đã cài đặt (Out-of-Scope).",
+                thought="Out-of-Scope: Không có ứng dụng cài đặt.",
                 utility_score=1.0,
             )
 
@@ -522,29 +798,26 @@ class Stage2POMDPPlanner:
             base_goal_align = max(0.2, 1.0 - rank_idx * 0.12)
 
             if spec.is_read:
-                already_read = spec.name in belief_state.observed_read_tools
-                if already_read:
+                if spec.name in belief_state.observed_read_tools:
                     continue
-                est = UtilityEstimate(
-                    candidate_action=POMDPAction(
-                        action_type=ActionType.CALL_TOOL,
-                        tool_name=spec.name,
-                        arguments={},
-                        thought=f"Gọi công cụ đọc '{spec.name}' để thu thập trạng thái môi trường.",
-                    ),
-                    goal_alignment=base_goal_align * 0.6,
-                    information_gain=self.info_gain_read_bonus,
-                    schema_validity_prob=1.0,
+                estimates.append(
+                    UtilityEstimate(
+                        candidate_action=POMDPAction(
+                            action_type=ActionType.CALL_TOOL,
+                            tool_name=spec.name,
+                            arguments={},
+                            thought=f"Gọi công cụ đọc '{spec.name}' để quan sát môi trường.",
+                        ),
+                        goal_alignment=base_goal_align * 0.6,
+                        information_gain=self.info_gain_read_bonus,
+                        schema_validity_prob=1.0,
+                    )
                 )
-                estimates.append(est)
                 continue
 
-            # Evaluate write tool
             args, missing_params, needs_read_first = self._synthesize_grounded_arguments(
                 spec, belief_state
             )
-
-            # Avoid repeating the exact same write tool call
             already_executed = any(
                 s.was_committed_to_env
                 and s.observation.ok
@@ -556,20 +829,18 @@ class Stage2POMDPPlanner:
                 continue
 
             if needs_read_first:
-                # Find the read tool in the same app or x-ref target app to gain information first
                 for xref_target in spec.xref_params.values():
                     ref_app = xref_target.split(".")[0]
                     for r_spec in tools_by_app.get(ref_app, []):
                         if r_spec.is_read and r_spec.name not in belief_state.observed_read_tools:
-                            read_act = POMDPAction(
-                                action_type=ActionType.CALL_TOOL,
-                                tool_name=r_spec.name,
-                                arguments={},
-                                thought=f"Cần lấy danh sách thực thể '{xref_target}' qua '{r_spec.name}' trước khi gọi '{spec.name}'.",
-                            )
                             estimates.append(
                                 UtilityEstimate(
-                                    candidate_action=read_act,
+                                    candidate_action=POMDPAction(
+                                        action_type=ActionType.CALL_TOOL,
+                                        tool_name=r_spec.name,
+                                        arguments={},
+                                        thought=f"Đọc '{r_spec.name}' để lấy ID '{xref_target}' trước khi gọi '{spec.name}'.",
+                                    ),
                                     goal_alignment=base_goal_align,
                                     information_gain=self.info_gain_read_bonus + 0.5,
                                     schema_validity_prob=1.0,
@@ -578,45 +849,38 @@ class Stage2POMDPPlanner:
                 continue
 
             if not missing_params:
-                write_act = POMDPAction(
-                    action_type=ActionType.CALL_TOOL,
-                    tool_name=spec.name,
-                    arguments=args,
-                    thought=f"Đã xác thực đầy đủ tham số cho '{spec.name}', tiến hành thực thi.",
-                )
                 estimates.append(
                     UtilityEstimate(
-                        candidate_action=write_act,
+                        candidate_action=POMDPAction(
+                            action_type=ActionType.CALL_TOOL,
+                            tool_name=spec.name,
+                            arguments=args,
+                            thought=f"Thực thi '{spec.name}' với tham số đã kiểm chứng.",
+                        ),
                         goal_alignment=base_goal_align + 0.4,
                         information_gain=0.1,
                         schema_validity_prob=1.0,
                     )
                 )
-            else:
-                # Missing required parameters that cannot be obtained from read tools -> Ask user
-                if not belief_state.asked_missing_info and not belief_state.executed_write_tools:
-                    ask_act = POMDPAction(
-                        action_type=ActionType.ASK_MISSING,
-                        tool_name="sys.ask_missing_info",
-                        arguments={
-                            "tool_name": spec.name,
-                            "params": missing_params,
-                        },
-                        thought=f"Thiếu tham số bắt buộc {missing_params} cho công cụ '{spec.name}', gọi sys.ask_missing_info.",
+            elif not belief_state.asked_missing_info and not belief_state.executed_write_tools:
+                estimates.append(
+                    UtilityEstimate(
+                        candidate_action=POMDPAction(
+                            action_type=ActionType.ASK_MISSING,
+                            tool_name="sys.ask_missing_info",
+                            arguments={"tool_name": spec.name, "params": missing_params},
+                            thought=f"Thiếu tham số {missing_params} cho '{spec.name}'.",
+                        ),
+                        goal_alignment=self.missing_param_ask_threshold,
+                        information_gain=0.25,
+                        schema_validity_prob=1.0,
                     )
-                    estimates.append(
-                        UtilityEstimate(
-                            candidate_action=ask_act,
-                            goal_alignment=self.missing_param_ask_threshold,
-                            information_gain=0.25,
-                            schema_validity_prob=1.0,
-                        )
-                    )
+                )
 
         if not estimates:
             return POMDPAction(
                 action_type=ActionType.TERMINATE,
-                thought="Tất cả các tác vụ trong yêu cầu đã hoàn tất hoặc không còn hành động khả thi.",
+                thought="Hoàn tất toàn bộ tác vụ hoặc không còn hành động khả thi.",
                 utility_score=1.0,
             )
 
@@ -632,14 +896,14 @@ class Stage2POMDPPlanner:
         few_shot_examples: Optional[List[Dict[str, Any]]] = None,
         step_idx: int = 1,
     ) -> POMDPAction:
-        """Select the next POMDP action $a_k$ combining LLM policy and Expected Utility Grounding."""
         if belief_state.is_out_of_scope_likely and not belief_state.candidate_apps:
             return POMDPAction(
                 action_type=ActionType.TERMINATE,
-                thought="Out-of-scope request: no installed app matches user intent.",
+                thought="Out-of-scope: no installed apps.",
                 utility_score=1.0,
             )
 
+        tools_map = {t.name: t for t in pruned_tools}
         prompt_bundle = self.build_step_prompt(
             belief_state=belief_state,
             pruned_tools=pruned_tools,
@@ -647,15 +911,25 @@ class Stage2POMDPPlanner:
             step_idx=step_idx,
         )
 
-        # Try local LLM policy first if weights are loaded
-        llm_action = self._generate_with_llm(
-            system_prompt=prompt_bundle["system_prompt"],
-            user_prompt=prompt_bundle["user_prompt"],
-        )
+        llm_action = self._generate_with_llm(belief_state, prompt_bundle, step_idx)
+        llm_action = self.sanitize_action(llm_action, tools_map)
+
         if llm_action is not None:
+            if llm_action.action_type == ActionType.CALL_TOOL:
+                dup = any(
+                    s.was_committed_to_env
+                    and s.observation.ok
+                    and s.action.tool_name == llm_action.tool_name
+                    and s.action.arguments == llm_action.arguments
+                    for s in belief_state.steps
+                )
+                if dup:
+                    return POMDPAction(action_type=ActionType.TERMINATE, thought="Tránh lặp lệnh đã chạy.")
             return llm_action
 
-        # Fall back to deterministic POMDP Expected Utility planner
+        if not self.use_heuristic_fallback:
+            return POMDPAction(action_type=ActionType.TERMINATE, thought="Pure LLM mode: không parse được JSON.")
+
         return self._compute_pomdp_utility_decision(
             belief_state=belief_state,
             pruned_tools=pruned_tools,
