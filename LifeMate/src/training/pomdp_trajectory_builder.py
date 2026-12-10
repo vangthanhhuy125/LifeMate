@@ -1,4 +1,4 @@
-"""Converts labeled `train.jsonl` samples into unified step-by-step POMDP SFT trajectories."""
+"""Converts labeled `train.jsonl` samples into V3 step-by-step POMDP SFT trajectories (0% Train-Test Shift)."""
 
 import json
 import unicodedata
@@ -12,7 +12,7 @@ from src.utils.pomdp_types import SampleInput
 
 
 class POMDPTrajectoryBuilder:
-    """Builds strict leak-free RAG indices and multi-step POMDP SFT datasets from `train.jsonl`."""
+    """Builds strict leak-free RAG indices and multi-step POMDP SFT datasets aligned 100% with V3 Inference."""
 
     def __init__(self, config: Dict[str, Any]) -> None:
         self.config = config
@@ -44,7 +44,7 @@ class POMDPTrajectoryBuilder:
         }
 
     def build_sft_steps_for_sample(self, sample: SampleInput) -> List[Dict[str, Any]]:
-        """Decompose gold calls + multi-turn history into SFT steps aligned 100% with Stage 2."""
+        """Decompose gold calls + multi-turn history into SFT steps identical to Stage 1 & Stage 2 inference."""
         label = sample.label or {}
         gold_calls: List[Dict[str, Any]] = list(label.get("tool_calls") or [])
         gold_results: List[Any] = list(label.get("tool_results") or [])
@@ -53,27 +53,25 @@ class POMDPTrajectoryBuilder:
         norm_utt = nlu_res["normalized_text"]
         clues = nlu_res["clues"]
 
-        # Đảm bảo toàn bộ app xuất hiện trong đáp án chuẩn và history nằm trong cửa sổ schema gọn
-        forced_apps: List[str] = []
-        for tc in gold_calls:
-            if isinstance(tc, dict) and tc.get("name") and "." in str(tc["name"]):
-                app = self.pruner.canonical_app(str(tc["name"]).split(".")[0])
-                if app != "sys" and app not in forced_apps:
-                    forced_apps.append(app)
+        # Chỉ dùng app từ history (giống hệt Stage 1 khi suy luận thật, KHÔNG rò rỉ thứ tự từ gold_calls)
+        history_apps: List[str] = []
         for turn in sample.history or []:
             if isinstance(turn, dict):
                 for tc in turn.get("tool_calls") or []:
                     if isinstance(tc, dict) and tc.get("name") and "." in str(tc["name"]):
                         app = self.pruner.canonical_app(str(tc["name"]).split(".")[0])
-                        if app != "sys" and app not in forced_apps:
-                            forced_apps.append(app)
+                        if app != "sys" and app not in history_apps:
+                            history_apps.append(app)
 
         prune_out = self.pruner.prune_for_sample(
             sample_context=sample.context,
             normalized_utterance=norm_utt,
             extracted_clues=clues,
-            forced_apps=forced_apps,
+            forced_apps=history_apps,
         )
+
+        # Lưu danh sách Compact Tool Signatures (1 dòng/hàm) của toàn bộ installed_apps
+        tool_signatures = prune_out["tool_signatures"]
 
         sft_examples: List[Dict[str, Any]] = []
         step_history: List[Dict[str, Any]] = []
@@ -96,7 +94,7 @@ class POMDPTrajectoryBuilder:
                 "utterance": norm_utt,
                 "conversation_history": sample.history,
                 "context": sample.context,
-                "pruned_schemas": prune_out["schemas_json"],
+                "pruned_schemas": tool_signatures,
                 "history_so_far": list(step_history),
                 "target": target_json,
             })
@@ -105,7 +103,7 @@ class POMDPTrajectoryBuilder:
             step_history.append({
                 "step_idx": step_idx,
                 "tool_call": tc,
-                "tool_result": Stage2POMDPPlanner.compact_observation_result(raw_obs, max_items=6),
+                "tool_result": Stage2POMDPPlanner.compact_observation_result(raw_obs, max_items=15),
             })
 
         if not gold_calls or gold_calls[-1].get("name") != "sys.ask_missing_info":
@@ -116,7 +114,7 @@ class POMDPTrajectoryBuilder:
                 "utterance": norm_utt,
                 "conversation_history": sample.history,
                 "context": sample.context,
-                "pruned_schemas": prune_out["schemas_json"],
+                "pruned_schemas": tool_signatures,
                 "history_so_far": list(step_history),
                 "target": {
                     "thought": "Hoàn tất tác vụ hoặc ngoài phạm vi hỗ trợ.",
