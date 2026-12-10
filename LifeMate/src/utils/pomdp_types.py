@@ -196,10 +196,10 @@ class BeliefState:
 
         valid_ids: List[str] = []
         for item in candidates:
-            for id_field in ("id", "device_id", "account_id", "contact_id", "bill_id", "track_id", "playlist_id", "reminder_id", "alarm_id", "email_id", "order_id"):
-                val = item.get(id_field)
-                if isinstance(val, str) and val not in valid_ids:
-                    valid_ids.append(val)
+            for id_field, val in item.items():
+                if (id_field == "id" or id_field.endswith("_id")) and isinstance(val, str):
+                    if val and val not in valid_ids:
+                        valid_ids.append(val)
         return valid_ids
 
 
