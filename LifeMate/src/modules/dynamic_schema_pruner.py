@@ -1,4 +1,4 @@
-"""Dynamic Schema Pruning Module tailored for <5B LLMs and focused context budgets."""
+"""Dynamic Schema Pruning Module V3: Full Installed-App Retention with Ultra-Compact Tool Signatures."""
 
 import re
 from pathlib import Path
@@ -74,14 +74,14 @@ DOMAIN_KEYWORDS: Dict[str, List[str]] = {
     "gold_price": ["giá vàng", "vàng sjc", "vàng nhẫn", "vàng thế giới", "mua vàng", "bán vàng"],
     "fuel_price": ["giá xăng", "giá dầu", "ron 95", "đổ xăng", "xăng"],
     "stocks": ["cổ phiếu", "mã cổ", "chứng khoán", "giá vốn", "cảnh báo giá", "danh mục"],
-    "exchange_rate": ["tỷ giá", "đổi tiền", "ngoại tệ", "usd", "eur", "jpy"],
+    "exchange_rate": ["tỷ giá", "đổi tiền", "ngoại tệ", "usd", "eur", "jpy", "đô"],
     "calculator": ["tính", "quy đổi", "đổi đơn vị", "bao nhiêu phần trăm"],
     "habit_tracker": ["thói quen", "đánh dấu hôm nay", "ghi bù", "chạy bộ", "uống nước", "tập thể dục"],
     "fitness": ["bước chân", "calo", "mục tiêu vận động", "tập luyện", "fitness"],
     "medication": ["thuốc", "uống thuốc", "đơn thuốc", "liều thuốc"],
-    "learning": ["khóa học", "bài học", "học tập", "tiến độ học", "đăng ký học"],
+    "learning": ["khóa học", "bài học", "học tập", "tiến độ học", "đăng ký học", "tiếng hàn", "tiếng anh", "tiếng nhật"],
     "library": ["thư viện", "mượn sách", "đặt sách", "cuốn sách", "giữ sách"],
-    "video_meeting": ["họp trực tuyến", "phòng họp", "meeting", "zoom", "meet", "tham gia họp"],
+    "video_meeting": ["họp trực tuyến", "họp online", "phòng họp", "meeting", "zoom", "meet", "tham gia họp"],
     "news": ["tin tức", "bài báo", "báo", "tin nổi bật"],
     "lottery": ["xổ số", "kết quả xổ số", "giải đặc biệt", "đài"],
     "package_tracking": ["vận đơn", "kiện hàng", "giao hàng", "mã vận đơn", "bưu kiện"],
@@ -97,9 +97,18 @@ DOMAIN_KEYWORDS: Dict[str, List[str]] = {
     "loyalty": ["điểm thưởng", "đổi điểm", "voucher", "mã giảm giá", "thành viên"],
 }
 
+SHORT_TYPE_MAP: Dict[str, str] = {
+    "string": "str",
+    "integer": "int",
+    "number": "num",
+    "boolean": "bool",
+    "array": "list",
+    "object": "obj",
+}
+
 
 class DynamicSchemaPruner(SchemaPruner):
-    """Prunes the full split catalog down to focused installed apps for sub-5B LLMs."""
+    """Retains 100% of installed apps using ultra-compact 1-line tool signatures (~650-950 tokens total)."""
 
     def __init__(
         self,
@@ -115,7 +124,9 @@ class DynamicSchemaPruner(SchemaPruner):
             prune_cfg.get("retain_xref_provider_read_tools", True)
         )
         self.compact_descriptions = bool(prune_cfg.get("compact_descriptions", True))
-        self.max_focused_apps = int(prune_cfg.get("max_focused_apps", 5))
+        # V3: Giữ 100% ứng dụng đã cài đặt để không bao giờ bị cắt mất tool cần gọi
+        self.keep_all_installed_apps = bool(prune_cfg.get("keep_all_installed_apps", True))
+        self.max_focused_apps = int(prune_cfg.get("max_focused_apps", 25))
 
         self.app_keywords: Dict[str, List[str]] = {
             k: list(v) for k, v in DOMAIN_KEYWORDS.items()
@@ -126,6 +137,46 @@ class DynamicSchemaPruner(SchemaPruner):
     def canonical_app(app_name: str) -> str:
         a = str(app_name).strip()
         return APP_ALIASES.get(a, a)
+
+    @staticmethod
+    def to_compact_signature(spec: ToolSpec) -> str:
+        """Serialize a ToolSpec into a single token-efficient line (~18-25 tokens).
+
+        Example:
+            banking.transfer(from_account_id*:str@banking.accounts, beneficiary_id*:str@banking.beneficiaries, amount*:int, note:str) [write] - Chuyển khoản
+        """
+        raw_params = spec.parameters if isinstance(spec.parameters, dict) else {}
+        props = raw_params.get("properties") or {}
+        req_set = set(spec.required_params or raw_params.get("required") or [])
+
+        param_parts: List[str] = []
+        for p_name, p_def in props.items():
+            if not isinstance(p_def, dict):
+                continue
+            star = "*" if p_name in req_set else ""
+            enums = p_def.get("enum")
+            if isinstance(enums, list) and enums:
+                enum_str = "|".join(str(x) for x in enums[:8])
+                type_str = f"enum[{enum_str}]"
+            else:
+                raw_t = str(p_def.get("type") or "any").lower()
+                type_str = SHORT_TYPE_MAP.get(raw_t, raw_t)
+                if raw_t == "array" and isinstance(p_def.get("items"), dict):
+                    item_t = str(p_def["items"].get("type") or "any").lower()
+                    type_str = f"list[{SHORT_TYPE_MAP.get(item_t, item_t)}]"
+
+            xref = spec.xref_params.get(p_name) or p_def.get("x-ref")
+            xref_str = f"@{xref}" if xref else ""
+            param_parts.append(f"{p_name}{star}:{type_str}{xref_str}")
+
+        one_of_suffix = ""
+        if spec.one_of_groups:
+            groups_str = ",".join("|".join(g) for g in spec.one_of_groups if g)
+            if groups_str:
+                one_of_suffix = f" oneOf[{groups_str}]"
+
+        desc = re.sub(r"\s+", " ", str(spec.description or "")).strip()[:65]
+        return f"{spec.name}({', '.join(param_parts)}){one_of_suffix} [{spec.kind}] - {desc}"
 
     def _load_app_keywords(self) -> None:
         asr_cfg = self.config.get("asr", {})
@@ -251,26 +302,30 @@ class DynamicSchemaPruner(SchemaPruner):
         intent_apps = self.detect_intent_apps(normalized_utterance, clues)
         candidate_apps = [app for app in intent_apps if app in installed_set]
 
-        # Chỉ chặn cứng OOS khi không có bất kỳ ứng dụng nào được cài đặt
         is_out_of_scope_likely = len(installed_app_names) == 0
         total_catalog_count = max(1, len(self.tools_by_name))
 
+        # Sắp xếp app theo mức độ liên quan (history -> keyword -> điểm lexical), nhưng GIỮ 100% installed_apps
         scored_installed = self.score_installed_apps(installed_map, normalized_utterance, clues)
-        focused_apps: List[str] = []
+        ordered_apps: List[str] = []
         for fa in (forced_apps or []):
             canon_fa = self.canonical_app(fa)
-            if canon_fa in installed_set and canon_fa not in focused_apps:
-                focused_apps.append(canon_fa)
+            if canon_fa in installed_set and canon_fa not in ordered_apps:
+                ordered_apps.append(canon_fa)
         for ca in candidate_apps:
-            if ca not in focused_apps and len(focused_apps) < self.max_focused_apps:
-                focused_apps.append(ca)
+            if ca not in ordered_apps:
+                ordered_apps.append(ca)
         for _, app_id in scored_installed:
-            if app_id not in focused_apps and len(focused_apps) < self.max_focused_apps:
-                focused_apps.append(app_id)
+            if app_id not in ordered_apps:
+                ordered_apps.append(app_id)
+        for app_id in installed_app_names:
+            if app_id not in ordered_apps:
+                ordered_apps.append(app_id)
 
-        if "contacts" in installed_set and "contacts" not in focused_apps:
-            if set(focused_apps) & {"phone", "sms", "chat_ott", "email", "banking", "ewallet"}:
-                focused_apps.append("contacts")
+        if self.keep_all_installed_apps:
+            focused_apps = ordered_apps
+        else:
+            focused_apps = ordered_apps[: self.max_focused_apps]
 
         selected_tools: List[ToolSpec] = []
         seen_names: Set[str] = set()
@@ -300,12 +355,15 @@ class DynamicSchemaPruner(SchemaPruner):
                 selected_tools.append(meta_spec)
                 seen_names.add(meta_spec.name)
 
+        tool_signatures = [self.to_compact_signature(t) for t in selected_tools]
         reduction = 1.0 - (len(selected_tools) / float(total_catalog_count))
+
         return {
             "tools": selected_tools,
             "candidate_apps": candidate_apps if candidate_apps else focused_apps,
             "focused_apps": focused_apps,
             "is_out_of_scope_likely": is_out_of_scope_likely,
+            "tool_signatures": tool_signatures,
             "schemas_json": [
                 self.to_compact_json(t, self.compact_descriptions) for t in selected_tools
             ],
