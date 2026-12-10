@@ -52,7 +52,7 @@ class Stage1PerceptionAndGrounding:
         normalized_utterance = nlu_out["normalized_text"]
         extracted_clues = nlu_out["clues"]
 
-        # 3. Dynamic Schema Pruning & Out-of-Scope Detection
+        # 3. Dynamic Schema Pruning & Out-of-Scope Detection (giữ app từ lượt thoại trước)
         history_apps: List[str] = []
         for turn in sample.history or []:
             if isinstance(turn, dict):
@@ -68,6 +68,9 @@ class Stage1PerceptionAndGrounding:
             extracted_clues=extracted_clues,
             forced_apps=history_apps,
         )
+        pruned_tools: List[ToolSpec] = prune_out["tools"]
+        candidate_apps: List[str] = prune_out["candidate_apps"]
+        is_out_of_scope_likely: bool = prune_out["is_out_of_scope_likely"]
 
         # 4. Initialize POMDP Belief State b_0
         belief_state: BeliefState = self.memory.initialize_belief_state(
